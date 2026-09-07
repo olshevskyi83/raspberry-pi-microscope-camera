@@ -1,0 +1,23 @@
+[Unit]
+Description=Microscope Camera web controller
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=microscope-camera
+Group=microscope-camera
+SupplementaryGroups=video render
+WorkingDirectory=/opt/microscope-camera
+EnvironmentFile=-/etc/default/microscope-camera
+ExecStart=/opt/microscope-camera/.venv/bin/uvicorn microscope_camera.main:app --host 0.0.0.0 --port 8080 --workers 1
+Restart=on-failure
+RestartSec=3
+TimeoutStopSec=30
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/var/lib/microscope-camera
+
+[Install]
+WantedBy=multi-user.target

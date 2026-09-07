@@ -1,0 +1,38 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>Microscope Camera</title><meta name="description" content="Raspberry Pi HQ microscope camera controller">
+  <link rel="stylesheet" href="/static/style.css"><link rel="stylesheet" href="/static/video.css">
+</head>
+<body>
+  <header><div><p class="eyebrow">MICROSCOPEPI</p><h1>Camera control</h1></div><div id="cameraState" class="status"><i></i><span>Checking camera</span></div></header>
+  <nav><button class="nav active" data-page="camera">Camera</button><button class="nav" data-page="photos">Photos <span id="photoCount">0</span></button><button class="nav" data-page="videos">Videos <span id="videoCount">0</span></button><button class="nav" data-page="system">System</button></nav>
+  <main>
+    <section id="camera" class="page active">
+      <div class="preview-card">
+        <div class="preview"><img id="stream" alt="Live camera preview"><div id="previewEmpty"><div class="reticle"></div><p>Preview stopped</p></div><div id="captureFlash"></div><div id="recIndicator" class="rec-indicator"><i></i> REC <time id="recordTimer">00:00:00</time></div></div>
+        <div class="actionbar"><button id="previewButton" class="secondary">Start preview</button><button id="captureButton" class="capture"><span></span>Capture still</button></div>
+        <div class="recordbar"><div class="record-settings"><label>Video<select id="videoResolution"><option value="1080p">1920 × 1080</option><option value="720p">1280 × 720</option></select></label><label>FPS<select id="videoFrameRate"><option>15</option><option>25</option><option>30</option></select></label></div><button id="startRecording" class="record-button"><i></i> Start recording</button><button id="stopRecording" class="stop-button" disabled>Stop recording</button></div>
+      </div>
+      <form id="controls" class="panel"><div class="panel-title"><h2>Image controls</h2><span id="saveState">Ready</span></div>
+        <div class="control toggle-row"><label for="autoExposure">Auto exposure</label><label class="switch"><input id="autoExposure" type="checkbox" checked><span></span></label></div>
+        <div class="control manual-exposure"><label for="exposure">Exposure time <output id="exposureOut">10 ms</output></label><input id="exposure" type="range" min="100" max="200000" value="10000" step="100"></div>
+        <div class="control manual-exposure"><label for="gain">Analogue gain <output id="gainOut">1.0×</output></label><input id="gain" type="range" min="1" max="16" value="1" step="0.1"></div>
+        <div class="control toggle-row"><label for="autoWb">Auto white balance</label><label class="switch"><input id="autoWb" type="checkbox" checked><span></span></label></div>
+        <div class="control manual-wb"><label for="redGain">Red gain <output id="redGainOut">1.00</output></label><input id="redGain" type="range" min="0.5" max="3" value="1" step="0.02" disabled></div>
+        <div class="control manual-wb"><label for="blueGain">Blue gain <output id="blueGainOut">1.00</output></label><input id="blueGain" type="range" min="0.5" max="3" value="1" step="0.02" disabled></div>
+        <div class="control"><label for="brightness">Brightness <output id="brightnessOut">0.00</output></label><input id="brightness" type="range" min="-1" max="1" value="0" step="0.05"></div>
+        <div class="control"><label for="contrast">Contrast <output id="contrastOut">1.00</output></label><input id="contrast" type="range" min="0" max="4" value="1" step="0.05"></div>
+        <div class="zoom-controls"><p class="eyebrow">DIGITAL ZOOM</p><div class="control"><label for="zoom">Digital zoom <output id="zoomOut">1.0×</output></label><input id="zoom" type="range" min="1" max="4" value="1" step="0.1"><div class="zoom-presets"><button type="button" data-zoom="1">1×</button><button type="button" data-zoom="1.5">1.5×</button><button type="button" data-zoom="2">2×</button><button type="button" data-zoom="3">3×</button><button type="button" data-zoom="4">4×</button></div></div><div class="pan-controls"><button type="button" class="pan-up" data-pan-y="-1" aria-label="Pan up">↑</button><button type="button" class="pan-left" data-pan-x="-1" aria-label="Pan left">←</button><button type="button" id="centerPan" aria-label="Center zoomed area">●</button><button type="button" class="pan-right" data-pan-x="1" aria-label="Pan right">→</button><button type="button" class="pan-down" data-pan-y="1" aria-label="Pan down">↓</button><button type="button" id="resetZoom" class="reset-zoom">Reset / 1×</button></div><input id="panX" type="hidden" value="0"><input id="panY" type="hidden" value="0"></div>
+        <div class="split"><label>Resolution<select id="resolution"><option value="preview">1024 × 768</option><option value="1080p">1920 × 1080</option><option value="full">Full (stills)</option></select></label><label>Frame rate<select id="frameRate"><option>5</option><option>10</option><option selected>15</option><option>24</option><option>30</option></select></label></div>
+      </form>
+    </section>
+    <section id="photos" class="page"><div class="section-head"><div><p class="eyebrow">CAPTURE LIBRARY</p><h2>Photos</h2></div><button id="refreshPhotos" class="secondary">Refresh</button></div><div id="gallery" class="gallery"></div><div id="noPhotos" class="empty"><p>No captures yet</p><span>Full-resolution stills will appear here.</span></div></section>
+    <section id="videos" class="page"><div class="section-head"><div><p class="eyebrow">RECORDING LIBRARY</p><h2>Videos</h2></div><button id="refreshVideos" class="secondary">Refresh</button></div><div id="videoGallery" class="gallery video-gallery"></div><div id="noVideos" class="empty"><p>No recordings yet</p><span>Finished MP4 recordings will appear here.</span></div></section>
+    <section id="system" class="page"><div class="section-head"><div><p class="eyebrow">RASPBERRY PI</p><h2>System</h2></div></div><div class="metrics"><article><span>Camera</span><strong id="sysCamera">—</strong></article><article><span>CPU temperature</span><strong id="temperature">—</strong></article><article><span>Uptime</span><strong id="uptime">—</strong></article><article><span>Free storage</span><strong id="disk">—</strong></article></div><div class="danger"><div><h3>Safe shutdown</h3><p>Stops the camera and cleanly powers off the Raspberry Pi.</p></div><button id="shutdown" class="danger-button">Shut down</button></div></section>
+  </main>
+  <div id="toast" role="status" aria-live="polite"></div>
+  <dialog id="confirm"><h2>Shut down microscopepi?</h2><p>The web panel will disconnect. Wait for the Pi activity light to stop before removing power.</p><div><button id="cancelShutdown" class="secondary">Cancel</button><button id="confirmShutdown" class="danger-button">Shut down</button></div></dialog>
+  <script src="/static/app.js"></script>
+</body></html>
