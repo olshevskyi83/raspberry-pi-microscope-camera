@@ -1,0 +1,16 @@
+services:
+  microscope-pi:
+    build: .
+    container_name: microscope-pi-api
+    ports:
+      - "3013:3013"
+    environment:
+      PORT: "3013"
+      IMAGE_DIR: /data/images
+      MAX_UPLOAD_BYTES: "${MAX_UPLOAD_BYTES:-20971520}"
+    command: ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "3013", "--workers", "1"]
+    volumes:
+      - images:/data/images
+    restart: unless-stopped
+volumes:
+  images:

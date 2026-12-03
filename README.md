@@ -96,3 +96,7 @@ pytest -q
 - “Full” resolution in the UI still uses the lightweight preview size; captures always use the IMX477 full sensor resolution.
 - The gallery does not load full-resolution images for its grid.
 - Uninstall with `sudo systemctl disable --now microscope-camera`, remove the unit and `/opt/microscope-camera`; keep or archive `/var/lib/microscope-camera` separately.
+
+## Fujitsu image processing
+
+The tested CPU processing API lives in [`server/`](server/). It runs on port 3013 and accepts microscope stills from the Pi. See [`server/README.md`](server/README.md) for deployment and API examples. Publish further server changes after its tests and `/health` pass.

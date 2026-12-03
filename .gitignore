@@ -3,4 +3,8 @@ data/
 __pycache__/
 *.py[cod]
 .DS_Store
-
+.pytest_cache/
+.env
+.env.*
+server/analysis/*/
+server/comparisons/
