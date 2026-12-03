@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 import os
 import secrets
 import shutil
@@ -8,13 +9,18 @@ import subprocess
 import time
 from contextlib import asynccontextmanager
 from pathlib import Path
+from urllib.parse import urljoin, urlsplit
 
 from fastapi import Cookie, FastAPI, HTTPException, Request, Response
 from fastapi.responses import FileResponse, HTMLResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
+import httpx
 from pydantic import BaseModel, Field
 
-from .camera import CameraBusyError, CameraManager, LowDiskSpaceError, RESOLUTIONS
+from .camera import (
+    CameraBusyError, CameraManager, LowDiskSpaceError, RESOLUTIONS,
+    StaleControlUpdateError, WhiteBalanceError,
+)
 from .config import settings
 
 ROOT = Path(__file__).parent
@@ -22,6 +28,7 @@ START_TIME = time.monotonic()
 camera = CameraManager(
     settings.photo_dir, settings.video_dir, settings.mock_camera,
     (settings.preview_width, settings.preview_height), settings.min_video_free_bytes,
+    settings_path=settings.photo_dir.parent / "camera-settings.json",
 )
 
 
@@ -38,13 +45,13 @@ app.mount("/static", StaticFiles(directory=ROOT / "static"), name="static")
 
 class Controls(BaseModel):
     auto_exposure: bool
-    exposure_time: int = Field(ge=100, le=200_000)
-    analogue_gain: float = Field(ge=1.0, le=16.0)
+    exposure_time: int = Field(ge=1, le=2_147_483_647)
+    analogue_gain: float = Field(ge=1.0, le=32.0)
     auto_white_balance: bool
-    red_gain: float = Field(ge=0.5, le=3.0)
-    blue_gain: float = Field(ge=0.5, le=3.0)
-    brightness: float = Field(ge=-1.0, le=1.0)
-    contrast: float = Field(ge=0.0, le=4.0)
+    red_gain: float = Field(gt=0.0, le=32.0)
+    blue_gain: float = Field(gt=0.0, le=32.0)
+    brightness: float = Field(ge=-16.0, le=16.0)
+    contrast: float = Field(ge=0.0, le=64.0)
     zoom: float = Field(ge=1.0, le=4.0)
     pan_x: float = Field(ge=-1.0, le=1.0)
     pan_y: float = Field(ge=-1.0, le=1.0)
@@ -76,8 +83,34 @@ def status():
     return {
         "connected": camera.connected, "previewing": camera.previewing,
         "recording": camera.recording_status(), "error": camera.error,
-        "controls": camera.controls,
+        "controls": camera.control_state(),
     }
+
+
+@app.post("/api/white-balance/lock")
+async def lock_white_balance(request: Request, microscope_csrf: str | None = Cookie(None)):
+    csrf_ok(request, microscope_csrf)
+    request_id = request.headers.get("x-control-request-id", "")[:96]
+    if not request_id or not request_id.replace("-", "").replace("_", "").isalnum():
+        request_id = secrets.token_hex(12)
+    logging.getLogger("uvicorn.error").info("camera_control_request request_id=%s action=white_balance_lock", request_id)
+    try:
+        return await asyncio.to_thread(camera.lock_white_balance, request_id)
+    except WhiteBalanceError as exc:
+        raise HTTPException(exc.status_code, str(exc)) from exc
+
+
+@app.post("/api/white-balance/unlock")
+async def unlock_white_balance(request: Request, microscope_csrf: str | None = Cookie(None)):
+    csrf_ok(request, microscope_csrf)
+    request_id = request.headers.get("x-control-request-id", "")[:96]
+    if not request_id or not request_id.replace("-", "").replace("_", "").isalnum():
+        request_id = secrets.token_hex(12)
+    logging.getLogger("uvicorn.error").info("camera_control_request request_id=%s action=white_balance_unlock", request_id)
+    try:
+        return await asyncio.to_thread(camera.unlock_white_balance, request_id)
+    except WhiteBalanceError as exc:
+        raise HTTPException(exc.status_code, str(exc)) from exc
 
 
 @app.post("/api/preview/start")
@@ -106,13 +139,21 @@ def stream():
         raise HTTPException(409, "Preview is stopped")
 
     def frames():
-        last = None
-        while camera.previewing:
+        last_sequence = 0
+        inactive_since = None
+        while True:
             with camera.output.condition:
-                camera.output.condition.wait_for(lambda: camera.output.frame is not None and camera.output.frame is not last, timeout=2)
+                camera.output.condition.wait(timeout=1)
                 frame = camera.output.frame
-            if frame is not None and frame is not last:
-                last = frame
+                sequence = camera.output.sequence
+            if not camera.previewing:
+                inactive_since = inactive_since or time.monotonic()
+                if time.monotonic() - inactive_since > 10:
+                    return
+                continue
+            inactive_since = None
+            if frame is not None and sequence != last_sequence:
+                last_sequence = sequence
                 yield b"--frame\r\nContent-Type: image/jpeg\r\n\r\n" + frame + b"\r\n"
     return StreamingResponse(frames(), media_type="multipart/x-mixed-replace; boundary=frame")
 
@@ -122,8 +163,44 @@ async def controls(values: Controls, request: Request, microscope_csrf: str | No
     csrf_ok(request, microscope_csrf)
     if values.resolution not in RESOLUTIONS:
         raise HTTPException(422, "Unsupported resolution")
+    client_id = request.headers.get("x-control-client", "")[:96]
+    request_id = request.headers.get("x-control-request-id", "")[:96]
     try:
-        return await asyncio.to_thread(camera.update_controls, values.model_dump())
+        revision_header = request.headers.get("x-control-revision")
+        revision = int(revision_header) if revision_header is not None else None
+        if revision is not None and revision < 0:
+            raise ValueError
+    except ValueError as exc:
+        raise HTTPException(400, "Invalid control revision") from exc
+    if not request_id or not request_id.replace("-", "").replace("_", "").isalnum():
+        request_id = secrets.token_hex(12)
+    if client_id and not client_id.replace("-", "").replace("_", "").isalnum():
+        raise HTTPException(400, "Invalid control client identifier")
+    request_id = f"{client_id or 'anonymous'}:{revision if revision is not None else '-'}:{request_id}"
+    log = logging.getLogger("uvicorn.error")
+    log.info("camera_control_request request_id=%s requested=%s", request_id, values.model_dump())
+    try:
+        return await asyncio.to_thread(
+            camera.update_controls, values.model_dump(),
+            client_id=client_id or None, revision=revision, request_id=request_id,
+        )
+    except StaleControlUpdateError as exc:
+        raise HTTPException(409, str(exc)) from exc
+    except WhiteBalanceError as exc:
+        raise HTTPException(exc.status_code, str(exc)) from exc
+    except CameraBusyError as exc:
+        raise HTTPException(409, str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(503, str(exc)) from exc
+
+
+@app.post("/api/controls/reset")
+async def reset_controls(request: Request, microscope_csrf: str | None = Cookie(None)):
+    csrf_ok(request, microscope_csrf)
+    try:
+        return await asyncio.to_thread(camera.reset_controls)
     except CameraBusyError as exc:
         raise HTTPException(409, str(exc)) from exc
     except Exception as exc:
@@ -153,10 +230,23 @@ def safe_photo(name: str) -> Path:
 
 @app.get("/api/photos")
 def photos():
+    paths = sorted(settings.photo_dir.glob("*.jpg"), reverse=True)
+    names = {path.name for path in paths}
     items = []
-    for path in sorted(settings.photo_dir.glob("*.jpg"), reverse=True):
+    for path in paths:
         stat = path.stat()
-        items.append({"name": path.name, "timestamp": stat.st_mtime, "size": stat.st_size})
+        processed_from = None
+        if path.stem.endswith("_processed"):
+            candidate = path.stem[:-10] + ".jpg"
+            if candidate in names:
+                processed_from = candidate
+        else:
+            marker = "_processed_"
+            prefix, found, suffix = path.stem.rpartition(marker)
+            if found and suffix.isdigit() and f"{prefix}.jpg" in names:
+                processed_from = f"{prefix}.jpg"
+        items.append({"name": path.name, "timestamp": stat.st_mtime, "size": stat.st_size,
+                      "processed_from": processed_from})
     return items
 
 
@@ -170,6 +260,67 @@ def thumbnail(name: str):
     safe_photo(name)
     thumb = settings.photo_dir / ".thumbs" / name
     return FileResponse(thumb if thumb.is_file() else settings.photo_dir / name, media_type="image/jpeg")
+
+
+@app.post("/api/photos/{name}/process")
+async def process_photo(name: str, request: Request,
+                        operation: str = "autocontrast",
+                        strength: float | None = None,
+                        protect_center: bool | None = None,
+                        microscope_csrf: str | None = Cookie(None)):
+    csrf_ok(request, microscope_csrf)
+    if operation not in {"autocontrast", "sharpen", "chromatic_aberration", "purple_fringe_removal"}:
+        raise HTTPException(422, "Unsupported image operation")
+    if strength is not None and not 0 <= strength <= 1:
+        raise HTTPException(422, "Strength must be between 0 and 1")
+    applied_strength = (0.35 if operation == "purple_fringe_removal" else 0.65) if strength is None else strength
+    applied_protect_center = True if protect_center is None else protect_center
+    source = safe_photo(name)
+    try:
+        async with httpx.AsyncClient(timeout=httpx.Timeout(180.0, connect=10.0)) as client:
+            with source.open("rb") as image_file:
+                response = await client.post(
+                    settings.fujitsu_process_url,
+                    files={"file": (source.name, image_file, "image/jpeg")},
+                    data={"operation": operation,
+                          **({"strength": str(applied_strength)}
+                             if operation == "purple_fringe_removal" else {}),
+                          **({"strength": str(applied_strength), "protect_center": str(applied_protect_center).lower()}
+                             if operation == "chromatic_aberration" else {})},
+                )
+            response.raise_for_status()
+            payload = response.json()
+            result_url = payload["result"]["url"]
+            if not isinstance(result_url, str):
+                raise ValueError("Missing result.url")
+            result_path = urlsplit(result_url)
+            if (result_path.scheme or result_path.netloc or result_path.query or result_path.fragment
+                    or not result_path.path.startswith("/api/v1/images/")
+                    or not result_path.path.endswith("/result")
+                    or ".." in result_path.path.split("/")):
+                raise ValueError("result.url must be a relative Fujitsu image result API path")
+            fujitsu = urlsplit(settings.fujitsu_process_url)
+            if fujitsu.scheme not in {"http", "https"} or not fujitsu.netloc:
+                raise ValueError("Invalid Fujitsu processing URL")
+            result_download_url = urljoin(
+                f"{fujitsu.scheme}://{fujitsu.netloc}/", result_path.path.lstrip("/")
+            )
+            result_response = await client.get(result_download_url)
+            result_response.raise_for_status()
+            image_data = result_response.content
+            if not image_data.startswith(b"\xff\xd8\xff"):
+                raise ValueError("Fujitsu result is not a JPEG image")
+    except (httpx.HTTPError, ValueError, KeyError, TypeError) as exc:
+        raise HTTPException(502, f"Fujitsu image processing failed: {exc}") from exc
+
+    stem = source.stem
+    output = settings.photo_dir / f"{stem}_processed.jpg"
+    index = 2
+    while output.exists():
+        output = settings.photo_dir / f"{stem}_processed_{index}.jpg"
+        index += 1
+    output.write_bytes(image_data)
+    return {"filename": output.name}
 
 
 @app.delete("/api/photos/{name}")
